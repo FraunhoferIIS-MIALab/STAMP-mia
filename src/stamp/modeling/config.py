@@ -99,6 +99,13 @@ class TransMILModelParams(BaseModel):
     dim_hidden: int = 512
 
 
+class ABMILModelParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dim_hidden: int = 256
+    dim_attention: int = 128
+    dropout: float = 0.25
+
+
 class BarspoonParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
     d_model: int = 512
@@ -128,6 +135,7 @@ class ModelParams(BaseModel):
     model_config = ConfigDict(extra="forbid")
     vit: VitModelParams = Field(default_factory=VitModelParams)
     trans_mil: TransMILModelParams = Field(default_factory=TransMILModelParams)
+    abmil: ABMILModelParams = Field(default_factory=ABMILModelParams)
     mlp: MlpModelParams = Field(default_factory=MlpModelParams)
     linear: LinearModelParams = Field(default_factory=LinearModelParams)
     barspoon: BarspoonParams = Field(default_factory=BarspoonParams)

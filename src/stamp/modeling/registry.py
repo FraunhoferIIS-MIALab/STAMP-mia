@@ -21,6 +21,7 @@ class ModelName(StrEnum):
     VIT = "vit"
     MLP = "mlp"
     TRANS_MIL = "trans_mil"
+    ABMIL = "abmil"
     LINEAR = "linear"
     BARSPOON = "barspoon"
 
@@ -53,6 +54,9 @@ def load_model_class(task: Task, feature_type: str, model_name: ModelName):
             from stamp.modeling.models.trans_mil import (
                 TransMIL as ModelClass,
             )
+
+        case ModelName.ABMIL:
+            from stamp.modeling.models.abmil import ABMIL as ModelClass
 
         case ModelName.MLP:
             from stamp.modeling.models.mlp import MLP as ModelClass
