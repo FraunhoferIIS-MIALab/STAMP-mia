@@ -349,39 +349,21 @@ def setup_model_from_dataloaders(
     return model
 
 
-def setup_dataloaders_for_training(
+def split_patients_for_validation(
     *,
     patient_to_data: Mapping[PatientId, PatientData[GroundTruth | None | dict]],
     task: Task,
-    categories: Sequence[Category] | None,
-    bag_size: int,
-    batch_size: int,
-    num_workers: int,
-    train_transform: Callable[[torch.Tensor], torch.Tensor] | None,
-    feature_type: str,
 ) -> tuple[
-    DataLoader,
-    DataLoader,
-    Sequence[Category] | Mapping[str, Sequence[Category]],
-    int,
     Sequence[PatientId],
     Sequence[PatientId],
 ]:
-    """
-    Creates train/val dataloaders for tile-level or patient-level features.
+    """Split patients into train and validation subsets using the default STAMP logic."""
 
-    Returns:
-        train_dl, valid_dl, categories, feature_dim, train_patients, valid_patients
-    """
-
-    # Stratified split
     ground_truths = [
         patient_data.ground_truth
         for patient_data in patient_to_data.values()
         if patient_data.ground_truth is not None
     ]
-
-    _logger.info(f"Task: {feature_type} {task}")
 
     if len(ground_truths) != len(patient_to_data):
         raise ValueError(
@@ -437,15 +419,50 @@ def setup_dataloaders_for_training(
         stratify = statuses
     elif task == "regression":
         stratify = None
+    else:
+        raise ValueError(f"Unsupported task: {task}")
 
     train_patients, valid_patients = cast(
-        tuple[Sequence[PatientId], Sequence[PatientId]],
+        tuple[list[PatientId], list[PatientId]],
         train_test_split(
             list(patient_to_data),
             stratify=cast(Any, stratify),
             shuffle=True,
             random_state=0,
         ),
+    )
+    return train_patients, valid_patients
+
+
+def setup_dataloaders_for_training(
+    *,
+    patient_to_data: Mapping[PatientId, PatientData[GroundTruth | None | dict]],
+    task: Task,
+    categories: Sequence[Category] | None,
+    bag_size: int,
+    batch_size: int,
+    num_workers: int,
+    train_transform: Callable[[torch.Tensor], torch.Tensor] | None,
+    feature_type: str,
+) -> tuple[
+    DataLoader,
+    DataLoader,
+    Sequence[Category] | Mapping[str, Sequence[Category]],
+    int,
+    Sequence[PatientId],
+    Sequence[PatientId],
+]:
+    """
+    Creates train/val dataloaders for tile-level or patient-level features.
+
+    Returns:
+        train_dl, valid_dl, categories, feature_dim, train_patients, valid_patients
+    """
+
+    _logger.info(f"Task: {feature_type} {task}")
+    train_patients, valid_patients = split_patients_for_validation(
+        patient_to_data=patient_to_data,
+        task=task,
     )
 
     if feature_type in ("tile", "slide", "patient"):

@@ -22,7 +22,11 @@ from stamp.modeling.deploy import (
     _to_survival_prediction_df,
     load_model_from_ckpt,
 )
-from stamp.modeling.train import setup_model_from_dataloaders, train_model_
+from stamp.modeling.train import (
+    setup_model_from_dataloaders,
+    split_patients_for_validation,
+    train_model_,
+)
 from stamp.modeling.transforms import VaryPrecisionTransform
 from stamp.types import (
     GroundTruth,
@@ -192,15 +196,29 @@ def categorical_crossval_(
 
         # Train the model
         if not (split_dir / "model.ckpt").exists():
-            # Build train and test dataloaders directly (pure 2-way k-fold split)
-            train_patient_ids = [
+            outer_train_patient_ids = [
                 pid for pid in split.train_patients if pid in patient_to_data
             ]
             test_patient_ids = [
                 pid for pid in split.test_patients if pid in patient_to_data
             ]
+            fold_patient_to_data = {
+                pid: patient_to_data[pid] for pid in outer_train_patient_ids
+            }
+            train_patient_ids, valid_patient_ids = split_patients_for_validation(
+                patient_to_data=fold_patient_to_data,
+                task=config.task,
+            )
             train_patient_data = [patient_to_data[pid] for pid in train_patient_ids]
-            test_patient_data = [patient_to_data[pid] for pid in test_patient_ids]
+            valid_patient_data = [patient_to_data[pid] for pid in valid_patient_ids]
+
+            _logger.info(
+                "Split %s sizes: train=%s, valid=%s, test=%s",
+                split_i,
+                len(train_patient_ids),
+                len(valid_patient_ids),
+                len(test_patient_ids),
+            )
 
             fold_categories = (
                 categories
@@ -236,10 +254,10 @@ def categorical_crossval_(
                 transform=train_transform,
                 categories=fold_categories,
             )
-            test_dl, _ = create_dataloader(
+            valid_dl, _ = create_dataloader(
                 feature_type=feature_type,
                 task=config.task,
-                patient_data=test_patient_data,
+                patient_data=valid_patient_data,
                 bag_size=None,
                 batch_size=1,
                 shuffle=False,
@@ -259,12 +277,12 @@ def categorical_crossval_(
 
             model = setup_model_from_dataloaders(
                 train_dl=train_dl,
-                valid_dl=test_dl,
+                valid_dl=valid_dl,
                 task=config.task,
                 train_categories=train_categories,
                 dim_feats=dim_feats,
                 train_patients=train_patient_ids,
-                valid_patients=test_patient_ids,
+                valid_patients=valid_patient_ids,
                 feature_type=feature_type,
                 advanced=advanced,
                 ground_truth_label=config.ground_truth_label,
@@ -278,7 +296,7 @@ def categorical_crossval_(
                 output_dir=split_dir,
                 model=model,
                 train_dl=train_dl,
-                valid_dl=test_dl,
+                valid_dl=valid_dl,
                 max_epochs=advanced.max_epochs,
                 patience=advanced.patience,
                 accelerator=advanced.accelerator,
@@ -289,9 +307,8 @@ def categorical_crossval_(
             else:
                 model = load_model_from_ckpt(split_dir / "model.ckpt")
 
-        # Deploy on test fold (used as validation/prediction set)
+        # Deploy on the held-out outer test fold
         if not (split_dir / "patient-preds.csv").exists():
-            # Prepare validation dataloader for predictions
             test_patients = [
                 pid for pid in split.test_patients if pid in patient_to_data
             ]
@@ -332,6 +349,8 @@ def categorical_crossval_(
                         ),
                         predictions=cast(Mapping[PatientId, torch.Tensor], predictions),
                         patient_label=config.patient_label,
+                        time_label=config.time_label,
+                        status_label=config.status_label,
                         cut_off=getattr(model.hparams, "train_pred_median", None),
                     ).to_csv(split_dir / "patient-preds.csv", index=False)
             elif config.task == "regression":
