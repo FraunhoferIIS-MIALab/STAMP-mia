@@ -199,6 +199,7 @@ class SelfAttention(nn.Module):
         attn_mask: Bool[Tensor, "batch sequence sequence"] | None,
         # Help, my abstractions are leaking!
         alibi_mask: Bool[Tensor, "batch sequence sequence"] | None,
+        attention_maps: list[Tensor] | None = None,
     ) -> Float[Tensor, "batch sequence proj_feature"]:
         """
         Args:
@@ -215,18 +216,25 @@ class SelfAttention(nn.Module):
         x = self.norm(x)
         match self.mhsa:
             case nn.MultiheadAttention():
-                attn_output, _ = self.mhsa(
+                attn_output, attention = self.mhsa(
                     x,
                     x,
                     x,
-                    need_weights=False,
+                    need_weights=attention_maps is not None,
+                    average_attn_weights=False,
                     attn_mask=(
                         attn_mask.repeat(self.mhsa.num_heads, 1, 1)
                         if attn_mask is not None
                         else None
                     ),
                 )
+                if attention_maps is not None:
+                    attention_maps.append(attention)
             case MultiHeadALiBi():
+                if attention_maps is not None:
+                    raise ValueError(
+                        "Attention rollout is unavailable for ViT models using ALiBi."
+                    )
                 attn_output = self.mhsa(
                     q=x,
                     k=x,
@@ -285,9 +293,16 @@ class Transformer(nn.Module):
         coords: Float[Tensor, "batch sequence 2"],
         attn_mask: Bool[Tensor, "batch sequence sequence"] | None,
         alibi_mask: Bool[Tensor, "batch sequence sequence"] | None,
+        attention_maps: list[Tensor] | None = None,
     ) -> Float[Tensor, "batch sequence proj_feature"]:
         for attn, ff in cast(Iterable[tuple[nn.Module, nn.Module]], self.layers):
-            x_attn = attn(x, coords=coords, attn_mask=attn_mask, alibi_mask=alibi_mask)
+            x_attn = attn(
+                x,
+                coords=coords,
+                attn_mask=attn_mask,
+                alibi_mask=alibi_mask,
+                attention_maps=attention_maps,
+            )
             x = x_attn + x
             x = ff(x) + x
 
@@ -326,24 +341,21 @@ class VisionTransformer(nn.Module):
             use_alibi=use_alibi,
         )
 
+        self.output_dim = dim_model
         self.mlp_head = nn.Sequential(nn.Linear(dim_model, dim_output))
 
-    @jaxtyped(typechecker=beartype)
-    def forward(
+    def _forward_features(
         self,
         bags: Float[Tensor, "batch tile feature"],
         *,
         coords: Float[Tensor, "batch tile 2"],
         mask: Bool[Tensor, "batch tile"] | None,
-    ) -> Float[Tensor, "batch logit"]:
+        attention_maps: list[Tensor] | None,
+    ) -> Float[Tensor, "batch dim_model"]:
         batch_size, _n_tiles, _n_features = bags.shape
 
-        # Map input sequence to latent space of TransMIL
         bags = self.project_features(bags)
 
-        # Prepend a class token to every bag,
-        # include it in the mask.
-        # TODO should the tiles be able to refer to the class token? Test!
         cls_tokens = repeat(self.class_token, "d -> b 1 d", b=batch_size)
         bags = torch.cat([cls_tokens, bags], dim=1)
         coords = torch.cat(
@@ -353,7 +365,11 @@ class VisionTransformer(nn.Module):
         match mask:
             case None:
                 bags = self.transformer(
-                    bags, coords=coords, attn_mask=None, alibi_mask=None
+                    bags,
+                    coords=coords,
+                    attn_mask=None,
+                    alibi_mask=None,
+                    attention_maps=attention_maps,
                 )
 
             case _:
@@ -363,10 +379,8 @@ class VisionTransformer(nn.Module):
                 square_attn_mask = torch.einsum(
                     "bq,bk->bqk", mask_with_class_token, mask_with_class_token
                 )
-                # Don't allow other tiles to reference the class token
                 square_attn_mask[:, 1:, 0] = True
 
-                # Don't apply ALiBi to the query, as the coordinates don't make sense here
                 alibi_mask = torch.zeros_like(square_attn_mask)
                 alibi_mask[:, 0, :] = True
                 alibi_mask[:, :, 0] = True
@@ -376,9 +390,48 @@ class VisionTransformer(nn.Module):
                     coords=coords,
                     attn_mask=square_attn_mask,
                     alibi_mask=alibi_mask,
+                    attention_maps=attention_maps,
                 )
 
-        # Only take class token
-        bags = bags[:, 0]
+        return bags[:, 0]
 
-        return self.mlp_head(bags)
+    @jaxtyped(typechecker=beartype)
+    def forward_features(
+        self,
+        bags: Float[Tensor, "batch tile feature"],
+        *,
+        coords: Float[Tensor, "batch tile 2"],
+        mask: Bool[Tensor, "batch tile"] | None,
+    ) -> Float[Tensor, "batch dim_model"]:
+        return self._forward_features(
+            bags,
+            coords=coords,
+            mask=mask,
+            attention_maps=None,
+        )
+
+    @jaxtyped(typechecker=beartype)
+    def forward(
+        self,
+        bags: Float[Tensor, "batch tile feature"],
+        *,
+        coords: Float[Tensor, "batch tile 2"],
+        mask: Bool[Tensor, "batch tile"] | None,
+    ) -> Float[Tensor, "batch logit"]:
+        return self.mlp_head(self.forward_features(bags, coords=coords, mask=mask))
+
+    def forward_with_attention(
+        self,
+        bags: Tensor,
+        *,
+        coords: Tensor,
+        mask: Tensor | None,
+    ) -> tuple[Tensor, list[Tensor]]:
+        attention_maps: list[Tensor] = []
+        features = self._forward_features(
+            bags,
+            coords=coords,
+            mask=mask,
+            attention_maps=attention_maps,
+        )
+        return self.mlp_head(features), attention_maps

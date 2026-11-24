@@ -7,7 +7,7 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 import logging
 from collections.abc import Collection, Iterable
 from pathlib import Path
-from typing import List, Optional, Tuple, cast
+from typing import List, Literal, Tuple, cast
 
 import h5py
 import matplotlib.pyplot as plt
@@ -15,6 +15,8 @@ import numpy as np
 import openslide
 import torch
 from matplotlib.axes import Axes
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 from packaging.version import Version
@@ -22,15 +24,27 @@ from PIL import Image
 from torch import Tensor
 from torch.func import jacrev
 
-from stamp.modeling.data import get_coords, get_stride
+from stamp.modeling.config import TrainConfig
+from stamp.modeling.data import (
+    get_coords,
+    get_stride,
+    patient_to_ground_truth_from_clini_table_,
+    slide_to_patient_from_slide_table_,
+)
 from stamp.modeling.deploy import load_model_from_ckpt
 from stamp.preprocessing import supported_extensions
 from stamp.preprocessing.tiling import get_slide_mpp_
-from stamp.types import DeviceLikeType, Microns, SlideMPP, TilePixels
+from stamp.types import DeviceLikeType, FeaturePath, Microns, SlideMPP, TilePixels
 
 _logger = logging.getLogger("stamp")
 
 _SlideLike = openslide.OpenSlide | openslide.ImageSlide
+
+_HEATMAP_CMAPS = {
+    "classification": "RdBu_r",
+    "regression": "magma",
+    "survival": "Reds",
+}
 
 
 def _gradcam_per_category(
@@ -61,55 +75,35 @@ def _attention_rollout_single(
     feats: Tensor,
     coords: Tensor,
 ) -> Tensor:
-    """
-    Attention rollout for regression/survival models.
-    Aggregates CLS→tile attention across all transformer layers.
-    Returns a 1D relevance map [tile], same shape as _gradcam_single.
-    """
+    """Return ViT CLS-to-tile relevance accumulated across attention layers."""
+    forward_with_attention = getattr(model, "forward_with_attention", None)
+    if forward_with_attention is None:
+        raise ValueError("Attention rollout is supported for standard ViT models only.")
 
-    device = feats.device
+    with torch.no_grad():
+        _, attention_maps = forward_with_attention(
+            feats.unsqueeze(0),
+            coords=coords.unsqueeze(0),
+            mask=None,
+        )
 
-    # --- 1. Forward pass to fill attn_weights in each SelfAttention layer ---
-    _ = model(
-        bags=feats.unsqueeze(0),
-        coords=coords.unsqueeze(0),
-        mask=torch.zeros(1, len(feats), dtype=torch.bool, device=device),
-    )
-
-    # --- 2. Rollout computation ---
-    attn_rollout: Optional[torch.Tensor] = None
-    transformer = getattr(model, "transformer", None)
-    if transformer is None:
-        raise RuntimeError("Model does not have a transformer attribute")
-    for layer in transformer.layers:
-        attn = getattr(layer, "attn_weights", None)
-        if attn is None:
-            first_child = next(iter(layer.children()), None)
-            if first_child is not None:
-                attn = getattr(first_child, "attn_weights", None)
-        if attn is None:
-            raise RuntimeError(
-                "SelfAttention.attn_weights not found. "
-                "Make sure SelfAttention stores them on the layer or its first child."
-            )
-
-        # attn: [heads, seq, seq]
-        attn = attn.mean(0)  # → [seq, seq]
-        attn = attn / (attn.sum(dim=-1, keepdim=True) + 1e-8)  # normalize rows
-
-        attn_rollout = attn if attn_rollout is None else attn_rollout @ attn
-
-    if attn_rollout is None:
+    if not attention_maps:
         raise RuntimeError("No attention maps collected from transformer layers.")
 
-    # --- 3. Extract CLS → tiles attention ---
-    cls_attn = attn_rollout[0, 1:]  # [tile]
+    rollout = torch.eye(
+        attention_maps[0].shape[-1],
+        dtype=attention_maps[0].dtype,
+        device=attention_maps[0].device,
+    )
+    for attention in attention_maps:
+        attention = attention[0].mean(dim=0)
+        attention = attention + torch.eye(
+            attention.shape[-1], dtype=attention.dtype, device=attention.device
+        )
+        attention = attention / attention.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+        rollout = rollout @ attention
 
-    # --- 4. Normalize for visualization consistency ---
-    cls_attn = cls_attn - cls_attn.min()
-    cls_attn = cls_attn / (cls_attn.max().clamp(min=1e-8))
-
-    return cls_attn
+    return rollout[0, 1:]
 
 
 def _gradcam_single(
@@ -139,6 +133,52 @@ def _gradcam_single(
     return cam
 
 
+def _single_tile_relevance(
+    model: torch.nn.Module,
+    feats: Tensor,
+    coords: Tensor,
+    *,
+    relevance_method: Literal["gradcam", "attention_rollout"],
+    model_name: str | None,
+) -> Tensor:
+    if relevance_method == "gradcam":
+        return _gradcam_single(model=model, feats=feats, coords=coords)
+    if model_name != "vit":
+        raise ValueError(
+            "Attention rollout heatmaps are supported for standard ViT models only."
+        )
+    return _attention_rollout_single(model=model, feats=feats, coords=coords)
+
+
+def _normalize_sequential_scores(scores: Tensor) -> Tensor:
+    """Map tile relevance to a robust [0, 1] range for colormap rendering."""
+    finite_scores = scores[torch.isfinite(scores)]
+    if finite_scores.numel() == 0:
+        return torch.zeros_like(scores)
+
+    low, high = torch.quantile(
+        finite_scores, torch.tensor([0.02, 0.98], device=scores.device)
+    )
+    scale = high - low
+    if scale <= torch.finfo(scores.dtype).eps:
+        return torch.zeros_like(scores)
+
+    return ((scores - low) / scale).clamp(0, 1)
+
+
+def _normalize_signed_scores(scores: Tensor) -> Tensor:
+    """Map signed tile evidence to a robust [-1, 1] range for diverging maps."""
+    finite_scores = scores[torch.isfinite(scores)]
+    if finite_scores.numel() == 0:
+        return torch.zeros_like(scores)
+
+    scale = torch.quantile(finite_scores.abs(), 0.98)
+    if scale <= torch.finfo(scores.dtype).eps:
+        return torch.zeros_like(scores)
+
+    return (scores / scale).clamp(-1, 1)
+
+
 def _vals_to_im(
     scores: Tensor,
     coords_norm: Tensor,
@@ -156,35 +196,57 @@ def _vals_to_im(
     return im
 
 
+def _get_thumbnail(
+    slide: _SlideLike,
+    *,
+    attention: torch.Tensor,
+    default_slide_mpp: SlideMPP | None,
+    cell_size_um: Microns,
+) -> np.ndarray:
+    mpp = get_slide_mpp_(slide, default_mpp=default_slide_mpp)
+    dims_um = np.array(slide.dimensions) * mpp
+    thumb_size = tuple(
+        np.round(dims_um * 8 / float(cell_size_um)).astype(int).tolist()
+    )
+    thumb = np.array(
+        slide.get_thumbnail(thumb_size)
+    )
+    return thumb[: attention.shape[0] * 8, : attention.shape[1] * 8]
+
+
 def _show_thumb(
     slide: _SlideLike,
     thumb_ax: Axes,
     attention: Tensor,
     default_slide_mpp: SlideMPP | None,
+    cell_size_um: Microns,
 ) -> np.ndarray:
-    mpp = get_slide_mpp_(slide, default_mpp=default_slide_mpp)
-    dims_um = np.array(slide.dimensions) * mpp
-    thumb_size = tuple(np.round(dims_um * 8 / 256).astype(int).tolist())
-    thumb = slide.get_thumbnail(thumb_size)
-    thumb_ax.imshow(np.array(thumb)[: attention.shape[0] * 8, : attention.shape[1] * 8])
-    return np.array(thumb)[: attention.shape[0] * 8, : attention.shape[1] * 8]
+    thumb = _get_thumbnail(
+        slide,
+        attention=attention,
+        default_slide_mpp=default_slide_mpp,
+        cell_size_um=cell_size_um,
+    )
+    thumb_ax.imshow(thumb)
+    return thumb
 
 
 def _get_thumb_array(
-    slide: _SlideLike,
+    slide,
     attention: torch.Tensor,
     default_slide_mpp: SlideMPP | None,
+    cell_size_um: Microns,
 ) -> np.ndarray:
     """
     Return a cropped thumbnail as a NumPy array without plotting.
     Use this instead of _show_thumb() when no Axes object is available.
     """
-    mpp = get_slide_mpp_(slide, default_mpp=default_slide_mpp)
-    dims_um = np.array(slide.dimensions) * mpp
-    thumb_size = tuple(np.round(dims_um * 8 / 256).astype(int).tolist())
-    thumb = np.array(slide.get_thumbnail(thumb_size))
-    thumb_crop = thumb[: attention.shape[0] * 8, : attention.shape[1] * 8]
-    return thumb_crop
+    return _get_thumbnail(
+        slide,
+        attention=attention,
+        default_slide_mpp=default_slide_mpp,
+        cell_size_um=cell_size_um,
+    )
 
 
 def _export_ranked_tiles(
@@ -284,14 +346,42 @@ def _create_overlay(
     return (overlay * 255).astype(np.uint8)
 
 
+def _add_heatmap_colorbar(
+    fig: Figure,
+    ax: Axes,
+    task: Literal["classification", "regression", "survival"],
+) -> None:
+    signed = task == "classification"
+    # Images are already RGBA, so their imshow artist has no scalar color mapping.
+    mappable = ScalarMappable(
+        norm=Normalize(vmin=-1 if signed else 0, vmax=1),
+        cmap=_HEATMAP_CMAPS[task],
+    )
+    fig.colorbar(
+        mappable,
+        ax=ax,
+        orientation="horizontal",
+        fraction=0.08,
+        pad=0.08,
+        ticks=[-1, -0.5, 0, 0.5, 1] if signed else [0, 0.25, 0.5, 0.75, 1],
+        label=(
+            "Normalized class evidence (per slide and class)"
+            if signed
+            else "Normalized relevance (per slide)"
+        ),
+    )
+
+
 def _create_plotted_overlay(
     thumb: np.ndarray,
     score_im: np.ndarray,
     category: str,
     slide_score: float,
     alpha: float,
+    *,
+    task: Literal["classification", "regression", "survival"],
 ) -> Tuple[Figure, Axes]:
-    """Creates a plotted overlay with title and legend."""
+    """Creates a plotted overlay with title, legend, and normalized color scale."""
     overlay = _create_overlay(thumb, score_im, alpha)
 
     fig, ax = plt.subplots(figsize=(10, 8))
@@ -299,7 +389,7 @@ def _create_plotted_overlay(
     ax.set_title(f"{category} - Slide Score: {slide_score:.3f}", fontsize=16, pad=20)
     ax.axis("off")
 
-    if category not in {"regression", "survival"}:
+    if task == "classification":
         legend_elements = [
             Patch(facecolor="red", alpha=0.7, label="Positive"),
             Patch(facecolor="blue", alpha=0.7, label="Negative"),
@@ -308,51 +398,124 @@ def _create_plotted_overlay(
             handles=legend_elements, loc="upper right", bbox_to_anchor=(0.98, 0.98)
         )
 
-    plt.tight_layout()
+    _add_heatmap_colorbar(fig, ax, task)
+    fig.tight_layout()
     return fig, ax
 
 
-def heatmaps_(
+def _caption_ground_truth(
+    h5_path: Path, training_config: TrainConfig | None
+) -> str | None:
+    if training_config is None:
+        _logger.warning(
+            "Skipping combined classification figure for %s: the training configuration "
+            "is required to read caption GT from training.clini_table.",
+            h5_path.name,
+        )
+        return None
+
+    _logger.warning(
+        "Heatmap captions use the clinical table from TRAINING: %s "
+        "(GT column: %s; slide table: %s). Ensure it contains the correct GT "
+        "for the slides being visualized.",
+        training_config.clini_table,
+        training_config.ground_truth_label,
+        training_config.slide_table,
+    )
+    if training_config.slide_table is None or not isinstance(
+        training_config.ground_truth_label, str
+    ):
+        raise ValueError(
+            "Combined classification captions require training.slide_table and a "
+            "single training.ground_truth_label."
+        )
+    patient_to_gt = patient_to_ground_truth_from_clini_table_(
+        clini_table_path=training_config.clini_table,
+        patient_label=training_config.patient_label,
+        ground_truth_label=training_config.ground_truth_label,
+    )
+    slide_to_patient = slide_to_patient_from_slide_table_(
+        slide_table_path=training_config.slide_table,
+        feature_dir=h5_path.parent,
+        patient_label=training_config.patient_label,
+        filename_label=training_config.filename_label,
+    )
+    patient = slide_to_patient.get(FeaturePath(h5_path))
+    ground_truth = patient_to_gt.get(patient) if patient is not None else None
+    if not isinstance(ground_truth, str) or ground_truth.strip().casefold() not in {
+        "methylated",
+        "unmethylated",
+    }:
+        _logger.warning(
+            "Skipping combined methylation figure for %s: no valid Methylated/"
+            "Unmethylated GT in the training tables (patient=%s, GT=%r).",
+            h5_path.name,
+            patient,
+            ground_truth,
+        )
+        return None
+    return ground_truth.strip().capitalize()
+
+
+def _create_methylation_figure(
     *,
-    feature_dir: Path,
-    wsi_dir: Path,
+    thumb: np.ndarray,
+    score_im: np.ndarray,
+    ground_truth: str,
+    predicted: str,
+    predicted_score: float,
+    opacity: float,
+) -> Figure:
+    fig = plt.figure(figsize=(14, 6), layout="constrained")
+    grid = fig.add_gridspec(1, 3, width_ratios=[1, 1, 0.04])
+    original_ax = fig.add_subplot(grid[0, 0])
+    overlay_ax = fig.add_subplot(grid[0, 1])
+    colorbar_ax = fig.add_subplot(grid[0, 2])
+    original_ax.imshow(thumb)
+    original_ax.set_title("Original image")
+    overlay_ax.imshow(_create_overlay(thumb, score_im, opacity))
+    overlay_ax.set_title("Attention Map Overlay")
+    for ax in (original_ax, overlay_ax):
+        ax.axis("off")
+    colorbar = fig.colorbar(
+        ScalarMappable(
+            norm=Normalize(vmin=-1, vmax=1),
+            cmap=_HEATMAP_CMAPS["classification"],
+        ),
+        cax=colorbar_ax,
+        orientation="vertical",
+        ticks=[-1, -0.5, 0, 0.5, 1],
+        label="Normalized evidence (per slide)",
+    )
+    colorbar.set_ticklabels(
+        ["-1 (Unmethylated)", "-0.5", "0 (Neutral)", "0.5", "1 (Methylated)"]
+    )
+    fig.suptitle(
+        f"GT = {ground_truth} | Predicted = {predicted} "
+        f"(Score = {predicted_score:.3f})",
+        fontsize=16,
+    )
+    return fig
+
+
+def _generate_heatmaps_for_slide(
+    *,
+    wsi_path: Path,
+    h5_path: Path,
     checkpoint_path: Path,
-    output_dir: Path,
-    slide_paths: Iterable[Path] | None,
+    plots_dir: Path,
+    raw_dir: Path,
+    tiles_dir: Path,
     device: DeviceLikeType,
     default_slide_mpp: SlideMPP | None,
     opacity: float,
-    # top tiles
     topk: int,
     bottomk: int,
+    relevance_method: Literal["gradcam", "attention_rollout"] = "gradcam",
+    training_config: TrainConfig | None = None,
 ) -> None:
-    # Collect slides to generate heatmaps for
-    if slide_paths is not None:
-        wsis_to_process = (wsi_dir / slide for slide in slide_paths)
-    else:
-        wsis_to_process = (
-            p for ext in supported_extensions for p in wsi_dir.glob(f"**/*{ext}")
-        )
-
-    for wsi_path in wsis_to_process:
-        h5_path = feature_dir / wsi_path.with_suffix(".h5").name
-
-        if not h5_path.exists():
-            _logger.info(f"could not find matching h5 file at {h5_path}. Skipping...")
-            continue
-
-        slide_output_dir = output_dir / h5_path.stem
-        # Create organized folder structure
-        plots_dir = slide_output_dir / "plots"
-        raw_dir = slide_output_dir / "raw"
-        tiles_dir = slide_output_dir / "tiles"
-
-        for dir_path in [plots_dir, raw_dir, tiles_dir]:
-            dir_path.mkdir(exist_ok=True, parents=True)
-
-        _logger.info(f"creating heatmaps for {wsi_path.name}")
-
-        slide = openslide.open_slide(wsi_path)
+    slide = openslide.open_slide(wsi_path)
+    try:
         slide_mpp = get_slide_mpp_(slide, default_mpp=default_slide_mpp)
         assert slide_mpp is not None, "could not determine slide MPP"
 
@@ -366,7 +529,15 @@ def heatmaps_(
             feats = torch.from_numpy(feats_np).float().to(device)
             coords_info = get_coords(h5)
             coords_um = torch.from_numpy(coords_info.coords_um).float()
-            stride_um = Microns(get_stride(coords_um))
+            try:
+                stride_um = Microns(get_stride(coords_um))
+            except ValueError:
+                stride_um = coords_info.tile_size_um
+                _logger.warning(
+                    "could not infer tile stride for %s; falling back to tile_size_um=%s",
+                    h5_path.name,
+                    stride_um,
+                )
 
             tile_size_slide_px = TilePixels(
                 int(round(float(coords_info.tile_size_um) / slide_mpp))
@@ -402,7 +573,19 @@ def heatmaps_(
             case "classification":
                 slide_score = slide_score.softmax(0)
                 # Find the class with highest probability
-                highest_prob_class_idx = slide_score.argmax().item()
+                highest_prob_class_idx = int(slide_score.argmax().item())
+                category_names = [str(cat).strip().casefold() for cat in model.categories]
+                methylated_idx = (
+                    category_names.index("methylated")
+                    if len(category_names) == 2
+                    and set(category_names) == {"methylated", "unmethylated"}
+                    else None
+                )
+                caption_gt = (
+                    _caption_ground_truth(h5_path, training_config)
+                    if methylated_idx is not None
+                    else None
+                )
 
                 gradcam = _gradcam_per_category(
                     model=model.model,
@@ -458,6 +641,7 @@ def heatmaps_(
                         coords_norm,
                     ).squeeze(-1),
                     default_slide_mpp=default_slide_mpp,
+                    cell_size_um=stride_um,
                 )
 
                 attention = None
@@ -496,12 +680,16 @@ def heatmaps_(
                     category_score = (
                         category_support * attention / attention.max()
                     )  # shape: [tile]
+                    category_score_for_color = _normalize_signed_scores(
+                        category_score
+                    )
 
                     score_im = cast(
                         np.ndarray,
-                        plt.get_cmap("RdBu_r")(
+                        plt.get_cmap(_HEATMAP_CMAPS["classification"])(
                             _vals_to_im(
-                                category_score.unsqueeze(-1) / 2 + 0.5, coords_norm
+                                category_score_for_color.unsqueeze(-1) / 2 + 0.5,
+                                coords_norm,
                             )
                             .squeeze(-1)
                             .cpu()
@@ -521,8 +709,28 @@ def heatmaps_(
                         .numpy()
                     )
 
+                    # The methylated signed map already contains both binary classes.
+                    if pos_idx == methylated_idx and caption_gt is not None:
+                        combined_fig = _create_methylation_figure(
+                            thumb=thumb,
+                            score_im=score_im,
+                            ground_truth=caption_gt,
+                            predicted=category_names[highest_prob_class_idx].capitalize(),
+                            predicted_score=slide_score[highest_prob_class_idx].item(),
+                            opacity=opacity,
+                        )
+                        try:
+                            combined_fig.savefig(
+                                plots_dir / f"combined-methylation-{h5_path.stem}.png",
+                                dpi=300,
+                                bbox_inches="tight",
+                            )
+                        finally:
+                            plt.close(combined_fig)
+
                     ax.imshow(score_im)
                     ax.set_title(f"{category} {slide_score[pos_idx].item():1.2f}")
+                    _add_heatmap_colorbar(fig, ax, "classification")
                     target_size = np.array(score_im.shape[:2][::-1]) * 8
 
                     Image.fromarray(np.uint8(score_im * 255)).resize(
@@ -547,6 +755,7 @@ def heatmaps_(
                         category=category,
                         slide_score=slide_score[pos_idx].item(),
                         alpha=opacity,
+                        task="classification",
                     )
                     overlay_fig.savefig(
                         plots_dir / f"overlay-{h5_path.stem}-{category}.png",
@@ -580,27 +789,30 @@ def heatmaps_(
                     ax.axis("off")
 
                 # Save overview plot to plots folder
+                fig.tight_layout()
                 fig.savefig(plots_dir / f"overview-{h5_path.stem}.png")
                 plt.close(fig)
 
             case "regression":
                 slide_score = slide_score.item()
 
-                # --- GradCAM computation ---
-                gradcam = _gradcam_single(
-                    model=model.model, feats=feats, coords=coords_um
+                relevance = _single_tile_relevance(
+                    model=model.model,
+                    feats=feats,
+                    coords=coords_um,
+                    relevance_method=relevance_method,
+                    model_name=model.hparams.get("model_name"),
                 )
-                tile_relevance = gradcam / gradcam.max().clamp(min=1e-8)
-                gradcam_2d = _vals_to_im(gradcam, coords_norm).squeeze(-1).detach()
-                gradcam_2d = (gradcam_2d - gradcam_2d.min()) / (
-                    gradcam_2d.max() - gradcam_2d.min() + 1e-8
-                )
+                tile_relevance = relevance / relevance.max().clamp(min=1e-8)
+                gradcam_2d = _vals_to_im(
+                    _normalize_sequential_scores(relevance), coords_norm
+                ).squeeze(-1).detach()
 
                 # --- Colormap + alpha identical to classification ---
-                score_im = plt.get_cmap("magma")(
+                score_im = plt.get_cmap(_HEATMAP_CMAPS["regression"])(
                     gradcam_2d.cpu().numpy()
                 )  # RGBA colormap
-                alpha_mask = _vals_to_im(gradcam, coords_norm).squeeze(-1)
+                alpha_mask = _vals_to_im(relevance, coords_norm).squeeze(-1)
                 score_im[..., -1] = (alpha_mask > 0).cpu().numpy().astype(np.float32)
 
                 # --- Save raw RGBA heatmap (no background) ---
@@ -614,6 +826,7 @@ def heatmaps_(
                     slide=slide,
                     attention=_vals_to_im(torch.zeros(len(feats), 1), coords_norm),
                     default_slide_mpp=default_slide_mpp,
+                    cell_size_um=stride_um,
                 )
                 Image.fromarray(thumb).save(raw_dir / f"thumbnail-{h5_path.stem}.png")
 
@@ -630,6 +843,7 @@ def heatmaps_(
                     category="regression",
                     slide_score=slide_score,
                     alpha=opacity,
+                    task="regression",
                 )
                 overlay_fig.savefig(
                     plots_dir / f"overlay-{h5_path.stem}.png",
@@ -644,8 +858,10 @@ def heatmaps_(
                 axs[0].set_title("Thumbnail")
                 axs[1].imshow(overlay)
                 axs[1].set_title(f"Prediction Heatmap ({slide_score:.3f})")
+                _add_heatmap_colorbar(fig, axs[1], "regression")
                 for ax in axs:
                     ax.axis("off")
+                fig.tight_layout()
                 fig.savefig(
                     plots_dir / f"overview-{h5_path.stem}.png",
                     dpi=300,
@@ -668,47 +884,28 @@ def heatmaps_(
             case "survival":
                 slide_score = slide_score.item()
 
-                # --- GradCAM computation ---
-                gradcam = _gradcam_single(
-                    model=model.model, feats=feats, coords=coords_um
+                relevance = _single_tile_relevance(
+                    model=model.model,
+                    feats=feats,
+                    coords=coords_um,
+                    relevance_method=relevance_method,
+                    model_name=model.hparams.get("model_name"),
                 )
-                tile_relevance = gradcam / gradcam.max().clamp(min=1e-8)
-                gradcam_2d = _vals_to_im(gradcam, coords_norm).squeeze(-1).detach()
-                gradcam_2d = (gradcam_2d - gradcam_2d.min()) / (
-                    gradcam_2d.max() - gradcam_2d.min() + 1e-8
+                tile_relevance = relevance / relevance.max().clamp(min=1e-8)
+                gradcam_2d = _vals_to_im(
+                    _normalize_sequential_scores(relevance), coords_norm
+                ).squeeze(-1).detach()
+
+                # --- Use sequential colormap for GradCAM relevance scores ---
+                # GradCAM shows tile-level relevance for the survival prediction
+                # Use Reds colormap to show magnitude of relevance (higher = more relevant)
+                score_im = plt.get_cmap(_HEATMAP_CMAPS["survival"])(
+                    gradcam_2d.cpu().numpy()
+                )  # RGBA colormap
+                alpha_mask = _vals_to_im(relevance, coords_norm).squeeze(-1)
+                score_im[..., -1] = (
+                    (alpha_mask > 0).cpu().numpy().astype(np.float32)
                 )
-
-                if getattr(model.hparams, "train_pred_median", None) is not None:
-                    # --- Apply diverging colormap (same style as classification) ---
-                    score_im = plt.get_cmap("RdBu_r")(
-                        (
-                            (gradcam_2d - model.hparams["train_pred_median"])
-                            / (
-                                2
-                                * (gradcam_2d - model.hparams["train_pred_median"])
-                                .abs()
-                                .amax()
-                                + 1e-8
-                            )
-                            + 0.5
-                        )
-                        .cpu()
-                        .numpy()
-                    )
-
-                    alpha_mask = _vals_to_im(gradcam, coords_norm).squeeze(-1)
-                    score_im[..., -1] = (
-                        (alpha_mask > 0).cpu().numpy().astype(np.float32)
-                    )
-                else:
-                    # --- Colormap + alpha identical to classification ---
-                    score_im = plt.get_cmap("Reds")(
-                        gradcam_2d.cpu().numpy()
-                    )  # RGBA colormap
-                    alpha_mask = _vals_to_im(gradcam, coords_norm).squeeze(-1)
-                    score_im[..., -1] = (
-                        (alpha_mask > 0).cpu().numpy().astype(np.float32)
-                    )
 
                 # --- Save raw RGBA heatmap (no background) ---
                 target_size = np.array(score_im.shape[:2][::-1]) * 8
@@ -721,6 +918,7 @@ def heatmaps_(
                     slide=slide,
                     attention=_vals_to_im(torch.zeros(len(feats), 1), coords_norm),
                     default_slide_mpp=default_slide_mpp,
+                    cell_size_um=stride_um,
                 )
                 Image.fromarray(thumb).save(raw_dir / f"thumbnail-{h5_path.stem}.png")
 
@@ -737,6 +935,7 @@ def heatmaps_(
                     category="survival",
                     slide_score=slide_score,
                     alpha=opacity,
+                    task="survival",
                 )
                 overlay_fig.savefig(
                     plots_dir / f"overlay-{h5_path.stem}.png",
@@ -751,8 +950,10 @@ def heatmaps_(
                 axs[0].set_title("Thumbnail")
                 axs[1].imshow(overlay)
                 axs[1].set_title(f"Prediction Heatmap ({slide_score:.3f})")
+                _add_heatmap_colorbar(fig, axs[1], "survival")
                 for ax in axs:
                     ax.axis("off")
+                fig.tight_layout()
                 fig.savefig(
                     plots_dir / f"overview-{h5_path.stem}.png",
                     dpi=300,
@@ -771,3 +972,70 @@ def heatmaps_(
                     topk=topk,
                     bottomk=bottomk,
                 )
+    finally:
+        slide.close()
+
+
+def heatmaps_(
+    *,
+    feature_dir: Path,
+    wsi_dir: Path,
+    checkpoint_path: Path,
+    output_dir: Path,
+    slide_paths: Iterable[Path] | None,
+    device: DeviceLikeType,
+    default_slide_mpp: SlideMPP | None,
+    opacity: float,
+    # top tiles
+    topk: int,
+    bottomk: int,
+    relevance_method: Literal["gradcam", "attention_rollout"] = "gradcam",
+    training_config: TrainConfig | None = None,
+) -> None:
+    # Collect slides to generate heatmaps for
+    if slide_paths is not None:
+        wsis_to_process = (wsi_dir / slide for slide in slide_paths)
+    else:
+        wsis_to_process = (
+            p for ext in supported_extensions for p in wsi_dir.glob(f"**/*{ext}")
+        )
+
+    for wsi_path in wsis_to_process:
+        h5_path = feature_dir / wsi_path.with_suffix(".h5").name
+
+        if not h5_path.exists():
+            _logger.info(f"could not find matching h5 file at {h5_path}. Skipping...")
+            continue
+
+        slide_output_dir = output_dir / h5_path.stem
+        # Create organized folder structure
+        plots_dir = slide_output_dir / "plots"
+        raw_dir = slide_output_dir / "raw"
+        tiles_dir = slide_output_dir / "tiles"
+
+        for dir_path in [plots_dir, raw_dir, tiles_dir]:
+            dir_path.mkdir(exist_ok=True, parents=True)
+
+        _logger.info(f"creating heatmaps for {wsi_path.name}")
+        try:
+            _generate_heatmaps_for_slide(
+                wsi_path=wsi_path,
+                h5_path=h5_path,
+                checkpoint_path=checkpoint_path,
+                plots_dir=plots_dir,
+                raw_dir=raw_dir,
+                tiles_dir=tiles_dir,
+                device=device,
+                default_slide_mpp=default_slide_mpp,
+                opacity=opacity,
+                topk=topk,
+                bottomk=bottomk,
+                relevance_method=relevance_method,
+                training_config=training_config,
+            )
+        except openslide.OpenSlideError as exc:
+            _logger.warning(
+                "skipping %s due to OpenSlide read error: %s",
+                wsi_path.name,
+                exc,
+            )

@@ -645,8 +645,8 @@ def _to_survival_prediction_df(
     ],
     predictions: Mapping[PatientId, torch.Tensor],
     patient_label: PandasLabel,
-    time_label: PandasLabel = "time",
-    status_label: PandasLabel = "event",
+    time_label: PandasLabel | None = None,
+    status_label: PandasLabel | None = None,
     cut_off: float | None = None,
     **kwargs,
 ) -> pd.DataFrame:
@@ -658,6 +658,9 @@ def _to_survival_prediction_df(
 
     Predictions are assumed to be risk scores (Cox model), shape [1].
     """
+    time_column = time_label or "time"
+    status_column = status_label or "event"
+
     rows: list[dict] = []
 
     for patient_id, pred in predictions.items():
@@ -677,9 +680,9 @@ def _to_survival_prediction_df(
         # call .split on ground-truth values — assume structured input. If
         # the value is not a 2-tuple/list, treat both fields as unknown.
         if isinstance(gt, (tuple, list)) and len(gt) == 2:
-            row[time_label], row[status_label] = gt
+            row[time_column], row[status_column] = gt
         else:
-            row[time_label], row[status_label] = None, None
+            row[time_column], row[status_column] = None, None
 
         rows.append(row)
 

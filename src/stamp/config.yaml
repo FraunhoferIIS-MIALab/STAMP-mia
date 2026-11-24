@@ -229,6 +229,10 @@ statistics:
 
 
 heatmaps:
+  # Binary classification models also produce a combined comparison figure.
+  # Its caption GT comes from training.clini_table, joined using training.slide_table
+  # and training's ground_truth_label, patient_label, and filename_label.
+  # A warning is logged explicitly because these are the TRAINING tables.
   output_dir: "/path/to/save/files/to"
 
   # Directory the extracted features are saved in.
@@ -241,6 +245,9 @@ heatmaps:
 
   # Overlay plot opacity. A value of 0 means transparent and 1 opaque.
   #opacity = 0.6
+
+  # Tile relevance method: "gradcam" (default) or "attention_rollout" (standard ViT only).
+  #relevance_method: "gradcam"
 
   # Slides to generate the heatmaps for.
   # The slide paths have to be specified relative to `wsi_dir`.

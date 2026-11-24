@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 import torch
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,6 +31,11 @@ class HeatmapConfig(BaseModel):
         description="Overlay plot opacity. A value of 0 means transparent and 1 opaque.",
         ge=0,
         le=1,
+    )
+
+    relevance_method: Literal["gradcam", "attention_rollout"] = Field(
+        default="gradcam",
+        description="Tile relevance method. Attention rollout is supported for standard ViT models only.",
     )
 
     topk: int = Field(
